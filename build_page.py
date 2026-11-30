@@ -438,7 +438,7 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
                             and norm(gl["name"].split(" ")[-1]) in gname]
                     match = full or last
                     if match:
-                        return match[0], (d[f"{side}_status"] or "DFO")
+                        return match[0], (d[f"{side}_status"] or "listed")
         best = max(goalies, key=lambda x: (x["gs"], x["gp"]))
         return best, "projected (most starts)"
 
