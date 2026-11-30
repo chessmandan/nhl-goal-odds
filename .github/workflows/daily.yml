@@ -1,0 +1,42 @@
+name: Build daily goal-odds page
+
+on:
+  schedule:
+    # Times are UTC. 15:07 UTC = 10:07 AM Eastern (9:07 AM during daylight time).
+    # 21:37 UTC = 4:37 PM Eastern, after most starting goalies are confirmed.
+    - cron: "7 15 * * *"
+    - cron: "37 21 * * *"
+  workflow_dispatch:   # adds a "Run workflow" button for a manual refresh
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-page
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build today's page
+        run: python build_page.py
+
+      - name: Publish
+        run: |
+          git config user.name  "goal-odds-bot"
+          git config user.email "goal-odds-bot@users.noreply.github.com"
+          git add docs
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Goal odds for $(TZ=America/New_York date +%F)"
+            git push
+          fi
