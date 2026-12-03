@@ -25,6 +25,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -48,6 +49,10 @@ AVAILABILITY = {0: 1.0, 1: 0.75, 2: 0.5}   # missed last N team games -> weight
 EXCLUDE_IF_MISSED = 3                       # missed >= N straight -> treat as out
 FALLBACK_RATE60 = {"F": 0.80, "D": 0.22}    # used only if MoneyPuck is unavailable
 LEAGUE_SH_PCT = 0.095                       # fallback shots -> goals conversion
+B2B_OWN, B2B_OPP = 0.97, 1.03               # team on 2nd night of back-to-back / opponent is
+PP_SHARE_SHRINK_XG = 3.0                    # regress a player's power-play share of his xG
+GTD_WEIGHT = 0.8                            # Daily Faceoff game-time decision
+NOT_IN_LINEUP_WEIGHT = 0.4                  # missing from Daily Faceoff's projected lineup
 
 NHL = "https://api-web.nhle.com/v1"
 MP = "https://moneypuck.com/moneypuck/playerData/seasonSummary/{season}/regular/{kind}.csv"
@@ -226,11 +231,18 @@ def get_standings_ga():
 # ----------------------------------------------------------------------------
 # MoneyPuck
 # ----------------------------------------------------------------------------
-def load_mp(kind, season):
-    text = http_get(MP.format(season=season, kind=kind))
-    if not text or "situation" not in text[:2000]:
-        return []
-    return [r for r in csv.DictReader(io.StringIO(text)) if r.get("situation") == "all"]
+_MP_ROWS = {}
+
+
+def load_mp(kind, season, situation="all"):
+    key = (kind, season)
+    if key not in _MP_ROWS:
+        text = http_get(MP.format(season=season, kind=kind))
+        if not text or "situation" not in text[:2000]:
+            _MP_ROWS[key] = []
+        else:
+            _MP_ROWS[key] = list(csv.DictReader(io.StringIO(text)))
+    return [r for r in _MP_ROWS[key] if r.get("situation") == situation]
 
 
 def pick(row, *keys):
@@ -272,6 +284,141 @@ def mp_teams(rows):
                      "ice": pick(r, "iceTime", "icetime") / 3600.0,
                      "gp": pick(r, "games_played")}
     return out
+
+
+# ----------------------------------------------------------------------------
+# NHL stats service (api.nhle.com/stats): power-play time, team PP% / PK%
+# ----------------------------------------------------------------------------
+NHL_STATS = "https://api.nhle.com/stats/rest/en"
+
+
+def get_pp_toi(season):
+    sid = f"{season}{season + 1}"
+    js = get_json(f"{NHL_STATS}/skater/timeonice?limit=-1&cayenneExp=seasonId={sid}%20and%20gameTypeId=2") or {}
+    return {r["playerId"]: num(r.get("ppTimeOnIcePerGame")) / 60.0 for r in js.get("data", []) if r.get("playerId")}
+
+
+def get_team_special_teams(season):
+    sid = f"{season}{season + 1}"
+    js = get_json(f"{NHL_STATS}/team/summary?limit=-1&cayenneExp=seasonId={sid}%20and%20gameTypeId=2") or {}
+    return {norm(r.get("teamFullName")): {"pp": num(r.get("powerPlayPct")), "pk": num(r.get("penaltyKillPct")),
+                                         "gp": num(r.get("gamesPlayed"))}
+            for r in js.get("data", [])}
+
+
+# ----------------------------------------------------------------------------
+# ESPN injury report
+# ----------------------------------------------------------------------------
+def get_espn_injuries():
+    js = get_json("https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries", use_cache=False) or {}
+    out = {}
+    for team in js.get("injuries", []):
+        tname = norm(team.get("displayName"))
+        for inj in team.get("injuries", []):
+            a = inj.get("athlete") or {}
+            status = inj.get("status") or (inj.get("type") or {}).get("description", "")
+            detail = (inj.get("details") or {}).get("type", "") or inj.get("shortComment", "")
+            out[(tname, norm(a.get("displayName")))] = {"status": status, "detail": detail}
+    return out
+
+
+def espn_status_weight(status):
+    s = (status or "").lower()
+    if any(k in s for k in ("out", "injured reserve", "suspen", "ir")):
+        return 0.0
+    if "day" in s:            # Day-To-Day
+        return 0.6
+    return 1.0
+
+
+# ----------------------------------------------------------------------------
+# Daily Faceoff line combinations
+# ----------------------------------------------------------------------------
+def _next_data(html):
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html or "", re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1))
+    except ValueError:
+        return None
+
+
+def team_slug(place, common):
+    s = unicodedata.normalize("NFKD", f"{place} {common}").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+
+
+def get_dfo_lines(slug):
+    d = _next_data(http_get(f"https://www.dailyfaceoff.com/teams/{slug}/line-combinations", use_cache=False))
+    if not d:
+        return None
+    pp = (d.get("props") or {}).get("pageProps") or {}
+    comb = pp.get("combinations") or {}
+    players = {}
+    for p in comb.get("players") or []:
+        key = norm(p.get("name"))
+        if not key:
+            continue
+        g = (p.get("groupIdentifier") or "").lower()
+        e = players.setdefault(key, {"line": None, "pp": None, "injury": None, "gtd": False})
+        if re.fullmatch(r"[fd]\d", g):
+            e["line"] = g.upper()
+        elif re.fullmatch(r"pp\d", g):
+            e["pp"] = g.upper()
+        if p.get("injuryStatus"):
+            e["injury"] = str(p["injuryStatus"])
+        if p.get("gameTimeDecision"):
+            e["gtd"] = True
+    return {"players": players, "updated": comb.get("updatedAt"),
+            "lineup_known": sum(1 for e in players.values() if e["line"]) >= 15}
+
+
+# ----------------------------------------------------------------------------
+# Sportsbook prices (optional): The Odds API, needs a free key in ODDS_API_KEY
+# ----------------------------------------------------------------------------
+ODDS = "https://api.the-odds-api.com/v4/sports/icehockey_nhl"
+
+
+def _odds_get(url):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8")), r.headers.get("x-requests-remaining")
+    except Exception as e:
+        log(f"  ! odds request failed ({e})")
+        return None, None
+
+
+def get_market_odds(date_str, key):
+    """{(norm player): {"best": int, "book": str, "implied": float, "n": int}}, remaining credits"""
+    events, remaining = _odds_get(f"{ODDS}/events?apiKey={key}")
+    out = {}
+    for ev in events or []:
+        try:
+            start = dt.datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00")).astimezone(ET).date()
+        except (KeyError, ValueError):
+            continue
+        if start.isoformat() != date_str:
+            continue
+        js, rem = _odds_get(f"{ODDS}/events/{ev['id']}/odds?apiKey={key}&regions=us"
+                            "&markets=player_goal_scorer_anytime&oddsFormat=american")
+        remaining = rem or remaining
+        prices = {}
+        for bk in (js or {}).get("bookmakers", []):
+            for mk in bk.get("markets", []):
+                for oc in mk.get("outcomes", []):
+                    if (oc.get("name") or "").lower() == "no":
+                        continue
+                    player = oc.get("description") or oc.get("name")
+                    price = oc.get("price")
+                    if player and isinstance(price, (int, float)):
+                        prices.setdefault(norm(player), []).append((int(price), bk.get("title", "")))
+        for k, lst in prices.items():
+            imp = sorted((100 / (p + 100)) if p > 0 else (-p / (-p + 100)) for p, _ in lst)
+            best = max(lst, key=lambda x: x[0])
+            out[k] = {"best": best[0], "book": best[1], "implied": imp[len(imp) // 2], "n": len(lst)}
+    return out, remaining
 
 
 # ----------------------------------------------------------------------------
@@ -326,7 +473,8 @@ def get_starting_goalies(date_str):
 
 
 def norm(s):
-    return re.sub(r"[^a-z]", "", (s or "").lower())
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z]", "", s.lower())
 
 
 # ----------------------------------------------------------------------------
@@ -366,10 +514,21 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
     gl_cur = mp_goalies(load_mp("goalies", season))
     gl_prev = mp_goalies(load_mp("goalies", season - 1))
     tm_cur = mp_teams(load_mp("teams", season))
+    tm_ev = mp_teams(load_mp("teams", season, "5on5"))
+    tm_pk = mp_teams(load_mp("teams", season, "4on5"))
+    pp_cur = mp_skaters(load_mp("skaters", season, "5on4"))
+    pp_prev = mp_skaters(load_mp("skaters", season - 1, "5on4"))
     have_mp = bool(mp_cur or mp_prev)
+    src_list = []   # [{name, ok, detail}] shown on the page
+
+    def status(name, ok, detail):
+        src_list.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    status("NHL API", True, f"schedule, rosters, season stats ({len(games)} games)")
     if have_mp:
-        sources.append("MoneyPuck.com")
+        status("MoneyPuck.com", True, "expected goals (all situations and power play), team defence, goalie quality")
     else:
+        status("MoneyPuck.com", False, "unavailable - using NHL shots/goals only")
         notes.append("MoneyPuck data unavailable - using NHL shots/goals only (less accurate).")
 
     priors = {}
@@ -380,6 +539,18 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
                 if (r["pos"] == "D") == (pos == "D") and r["ice"] > 0:
                     xg += r["xg"]; g += r["g"]; h += r["ice"]
         priors[pos] = (xg / h, g / h) if h > 50 else (FALLBACK_RATE60[pos], FALLBACK_RATE60[pos])
+
+    def rate(tbl):
+        return sum(t["xga"] for t in tbl.values()) / max(sum(t["ice"] for t in tbl.values()), 1e-9)
+    lg_ev60 = rate(tm_ev) if tm_ev else 0
+    lg_pk60 = rate(tm_pk) if tm_pk else 0
+    lg_pk_min = (sum(t["ice"] * 60 for t in tm_pk.values()) / max(sum(t["gp"] for t in tm_pk.values()), 1)
+                 if tm_pk else 0)
+    pp_prior = {}
+    for pos in ("F", "D"):
+        a = sum(r["xg"] for r in mp_cur.values() if (r["pos"] == "D") == (pos == "D"))
+        b = sum(r["xg"] for pid, r in pp_cur.items() if (mp_cur.get(pid, {}).get("pos") == "D") == (pos == "D"))
+        pp_prior[pos] = b / a if a > 20 else (0.2 if pos == "F" else 0.25)
 
     lg_xga60 = 1.0
     if tm_cur:
@@ -414,13 +585,53 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
             if gm.get("gameDate", "") < date_str:
                 team_dates.setdefault(p["team"], set()).add(gm["gameDate"])
 
+    # --- Extra sources -------------------------------------------------------
+    log("Loading NHL power-play ice time and special-teams rates")
+    pp_toi = get_pp_toi(season)
+    special = get_team_special_teams(season)
+    status("NHL stats service", bool(pp_toi or special),
+           f"power-play ice time for {len(pp_toi)} skaters, team PP%/PK%" if pp_toi else "unavailable")
+
+    log("Loading ESPN injury report")
+    injuries = get_espn_injuries()
+    status("ESPN injury report", bool(injuries), f"{len(injuries)} players listed" if injuries else "unavailable")
+
+    lines = {}
+    if not no_dfo:
+        log("Loading Daily Faceoff line combinations")
+        tg = {g[k]: (g["places"][g[k]], g["names"][g[k]]) for g in games for k in ("away", "home")}
+        with ThreadPoolExecutor(6) as ex:
+            got = dict(zip(teams, ex.map(lambda t: get_dfo_lines(team_slug(*tg[t])), teams)))
+        lines = {t: v for t, v in got.items() if v and v["players"]}
+        status("Daily Faceoff line combinations", bool(lines),
+               f"{len(lines)} of {len(teams)} teams" if lines else "unavailable")
+
+    yesterday = (date - dt.timedelta(days=1)).isoformat()
+    played_yday = {t for g in get_games(yesterday) for t in (g["away"], g["home"])}
+    b2b = {t for t in teams if t in played_yday}
+    status("Back-to-backs (NHL schedule)", True,
+           ", ".join(sorted(b2b)) + " played yesterday" if b2b else "no team on a back-to-back")
+
+    odds, odds_note = {}, ""
+    key = os.environ.get("ODDS_API_KEY", "").strip()
+    if key:
+        hour = dt.datetime.now(ET).hour
+        if hour >= 13 or os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" or os.environ.get("ODDS_ALWAYS"):
+            log("Loading sportsbook anytime-goal prices")
+            odds, remaining = get_market_odds(date_str, key)
+            odds_note = f"{len(odds)} players priced" + (f"; {remaining} API credits left this month" if remaining else "")
+            status("Sportsbook prices (The Odds API)", bool(odds), odds_note if odds else "no anytime-goal prices returned")
+        else:
+            status("Sportsbook prices (The Odds API)", False, "fetched on the afternoon update only, to save credits")
+    else:
+        status("Sportsbook prices (The Odds API)", False, "not set up (add a free ODDS_API_KEY to turn on)")
+
     dfo = []
     if not no_dfo:
         log("Checking Daily Faceoff starting goalies")
         dfo = get_starting_goalies(date_str)
-        if dfo:
-            sources.append("Daily Faceoff")
-        else:
+        status("Daily Faceoff starting goalies", bool(dfo), f"{len(dfo)} games" if dfo else "unavailable")
+        if not dfo:
             notes.append("Daily Faceoff starting goalies unavailable - assuming each team's #1 goalie.")
 
     def starter(team, game):
@@ -457,6 +668,19 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
             f = 1.08
         return min(max(f, 0.75), 1.35)
 
+    def split_factors(opp):
+        """(even-strength factor, power-play factor) for shooting against `opp`"""
+        if tm_ev.get(opp) and tm_pk.get(opp) and lg_ev60 and lg_pk60 and lg_pk_min:
+            ev, pk = tm_ev[opp], tm_pk[opp]
+            w = ev["gp"] / (ev["gp"] + TEAM_SHRINK_GAMES)
+            evf = 1 + w * ((ev["xga"] / max(ev["ice"], 1e-9)) / lg_ev60 - 1)
+            quality = (pk["xga"] / max(pk["ice"], 1e-9)) / lg_pk60          # how leaky their PK is
+            volume = (pk["ice"] * 60 / max(pk["gp"], 1)) / lg_pk_min          # how often they're shorthanded
+            ppf = 1 + w * (quality * volume - 1)
+            return evf, min(max(ppf, 0.5), 1.8)
+        f = team_factor(opp)
+        return f, f
+
     def team_factor(opp):
         if tm_cur and opp in tm_cur and tm_cur[opp]["ice"] > 0:
             t = tm_cur[opp]
@@ -476,7 +700,10 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
             gf = goalie_factor(opp_goalie)
             if not tm_cur and standings:
                 gf = 1.0
-            tf = team_factor(opp)
+            evf, ppf = split_factors(opp)
+            tl = lines.get(team)
+            sched_f = (B2B_OWN if team in b2b else 1.0) * (B2B_OPP if opp in b2b else 1.0)
+            opp_st = special.get(norm(f'{game["places"][opp]} {game["names"][opp]}'), {})
             for p in team_data[team][0].values():
                 pos = p["pos"]
                 c, pr = mp_cur.get(p["id"]), mp_prev.get(p["id"])
@@ -515,10 +742,53 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
                 if missed >= EXCLUDE_IF_MISSED and not include_out:
                     continue
                 avail = AVAILABILITY.get(missed, 0.35)
-                status = "active" if missed == 0 else f"missed last {missed}"
 
-                lam = rate60 * toi / 60.0 * tf * gf * (HOME_FACTOR if home else AWAY_FACTOR)
+                flags = [] if missed == 0 else [f"missed last {missed}"]
+
+                # ESPN injury report
+                inj = injuries.get((norm(f'{game["places"][team]} {game["names"][team]}'), norm(p["name"])))
+                if inj:
+                    w = espn_status_weight(inj["status"])
+                    if w == 0 and not include_out:
+                        continue
+                    avail = min(avail, w if w > 0 else 0.05)
+                    flags.append(f'{inj["status"]}' + (f' ({inj["detail"]})' if inj["detail"] else ""))
+                # Daily Faceoff lineup
+                dl = (tl or {}).get("players", {}).get(norm(p["name"])) if tl else None
+                line = dl["line"] if dl else None
+                pp_unit = dl["pp"] if dl else None
+                if dl and dl["injury"]:
+                    flags.append(f"DFO: {dl['injury']}")
+                    if dl["injury"].lower() in ("ir", "ltir", "out", "injured reserve") and not include_out:
+                        continue
+                    avail = min(avail, 0.6)
+                if dl and dl["gtd"]:
+                    flags.append("game-time decision")
+                    avail = min(avail, GTD_WEIGHT)
+                if tl and tl["lineup_known"] and not line:
+                    flags.append("not in projected lineup")
+                    avail = min(avail, NOT_IN_LINEUP_WEIGHT)
+                if dl and line and inj and espn_status_weight(inj["status"]) > 0:
+                    avail = max(avail, 0.85)    # listed day-to-day but in tonight's projected lines
+                pstatus = "; ".join(flags) if flags else "active"
+
+                # Power-play share of this player's chances
+                ppc, ppp = pp_cur.get(p["id"]), pp_prev.get(p["id"])
+                if c or pr:
+                    pp_xg = (ppc["xg"] if ppc else 0) + PRIOR_SEASON_WEIGHT * (ppp["xg"] if ppp else 0)
+                    share = (pp_xg + PP_SHARE_SHRINK_XG * pp_prior[pos]) / (xg + PP_SHARE_SHRINK_XG)
+                else:
+                    share = min(0.5, 2.2 * pp_toi.get(p["id"], 0) / max(toi, 1))
+                if pp_unit == "PP1":
+                    share = max(share, pp_prior[pos])
+                elif not pp_unit and tl and tl["lineup_known"] and pp_toi.get(p["id"], 0) < 0.5:
+                    share = min(share, 0.05)
+                share = min(max(share, 0.0), 0.7)
+                tf = (1 - share) * evf + share * ppf
+
+                lam = rate60 * toi / 60.0 * tf * gf * sched_f * (HOME_FACTOR if home else AWAY_FACTOR)
                 prob = avail * poisson_p(lam)
+                mk = odds.get(norm(p["name"]))
                 results.append({
                     "id": p["id"], "player": p["name"], "team": team, "opp": opp, "home": home,
                     "pos": p.get("pos_code", pos), "group": pos, "prob": round(prob, 4),
@@ -529,7 +799,13 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
                     "l10_shots": sum(int(num(x.get("shots"))) for x in recent) if recent else None,
                     "opp_goalie": opp_goalie["name"] if opp_goalie else "?",
                     "goalie_status": g_status, "goalie_factor": round(gf, 3),
-                    "opp_def_factor": round(tf, 3), "status": status,
+                    "opp_def_factor": round(tf, 3), "status": pstatus,
+                    "line": line, "pp_unit": pp_unit, "pp_toi": round(pp_toi.get(p["id"], 0), 1) if p["id"] in pp_toi else None,
+                    "pp_share": round(share, 3), "b2b": team in b2b, "opp_b2b": opp in b2b,
+                    "opp_pk": round(opp_st["pk"] * 100, 1) if opp_st.get("pk") else None,
+                    "book_odds": mk["best"] if mk else None, "book": mk["book"] if mk else None,
+                    "mkt_prob": round(mk["implied"], 4) if mk else None,
+                    "edge": round(prob - mk["implied"], 4) if mk else None,
                     "game": f'{game["away"]}@{game["home"]}',
                 })
 
@@ -538,10 +814,13 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
         r["rank"] = i
     game_list = [{"key": f'{g["away"]}@{g["home"]}', "away": g["away"], "home": g["home"],
                   "start": g["start"], "state": g["state"],
-                  "away_name": g["names"][g["away"]], "home_name": g["names"][g["home"]]}
+                  "away_name": g["names"][g["away"]], "home_name": g["names"][g["home"]],
+                  "b2b": [t for t in (g["away"], g["home"]) if t in b2b]}
                  for g in games]
     log("Done")
-    return {"date": date_str, "games": game_list, "results": results, "sources": sources,
+    sources = [x["name"] for x in src_list if x["ok"]]
+    return {"date": date_str, "games": game_list, "results": results, "sources": sources, "source_status": src_list,
+            "has_odds": bool(odds),
             "notes": notes, "generated": dt.datetime.now(ET).strftime("%b %d, %I:%M %p ET").replace(" 0", " ")}
 
 
@@ -640,6 +919,14 @@ tbody tr:hover{background:var(--panel2)}
 .dim{color:var(--muted)}
 .empty{padding:40px;text-align:center;color:var(--muted)}
 footer{color:var(--muted);font-size:12px;margin-top:16px;line-height:1.6}
+.game .b2b{font-size:11px;color:var(--warn);margin-top:6px}
+details.src{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:18px}
+details.src summary{cursor:pointer;color:var(--muted);font-size:13px}
+details.src ul{list-style:none;margin:10px 0 2px;padding:0;display:grid;gap:5px}
+details.src li{font-size:13px}
+details.src li b{font-weight:600}
+.ok{color:var(--good)}.no{color:var(--warn)}
+td.pos{color:var(--good)}td.neg{color:var(--muted)}
 @media (max-width:640px){header,main{padding-left:12px;padding-right:12px}.right{margin-left:0}}
 </style>
 </head>
@@ -656,6 +943,7 @@ footer{color:var(--muted);font-size:12px;margin-top:16px;line-height:1.6}
 </header>
 <main>
   <div class="notes" id="notes"></div>
+  <details class="src" id="srcbox"><summary id="srcsum">Data sources</summary><ul id="srclist"></ul></details>
   <h2>Games</h2>
   <div class="games" id="games"></div>
   <h2>All skaters</h2>
@@ -676,8 +964,12 @@ footer{color:var(--muted);font-size:12px;margin-top:16px;line-height:1.6}
   <footer>
     P(G) = model probability of scoring at least one goal. Fair = no-vig American odds implied by the model;
     compare with a sportsbook's anytime-goal price. xG = expected goals tonight. TOI = projected minutes.
-    G = season goals, L10 = goals in last 10 games. Goalie tags come from Daily Faceoff at build time.
-    Data: NHL API, <a href="https://moneypuck.com" style="color:var(--accent)">MoneyPuck.com</a>, Daily Faceoff.
+    G = season goals, L10 = goals in last 10 games. Line / PP = Daily Faceoff's projected line and power-play unit;
+    PP TOI = average power-play minutes per game. Book = best sportsbook price, Mkt = median implied chance across
+    books (includes the bookmaker's margin), Edge = P(G) minus Mkt. Status flags come from ESPN's injury report,
+    Daily Faceoff and recent games missed.
+    Data: NHL API &amp; NHL stats, <a href="https://moneypuck.com" style="color:var(--accent)">MoneyPuck.com</a>,
+    Daily Faceoff, ESPN, The Odds API (when set up).
     Updated automatically each morning and again late afternoon.
   </footer>
 </main>
@@ -686,10 +978,12 @@ const BOOT = /*__DATA__*/null;
 const DATA = BOOT.data;
 const $ = id => document.getElementById(id);
 const COLS = [
-  ["rank","#","num"],["player","Player"],["team","Team"],["opp","Opp"],["pos","Pos"],
-  ["prob","P(G)","num"],["fair_odds","Fair","num"],["exp_goals","xG","num"],["proj_toi","TOI","num"],
+  ["rank","#","num"],["player","Player"],["team","Team"],["opp","Opp"],["pos","Pos"],["line","Line"],["pp_unit","PP"],
+  ["prob","P(G)","num"],["fair_odds","Fair","num"]]
+  .concat(DATA.has_odds ? [["book_odds","Book","num"],["mkt_prob","Mkt","num"],["edge","Edge","num"]] : [])
+  .concat([["exp_goals","xG","num"],["proj_toi","TOI","num"],["pp_toi","PP TOI","num"],
   ["goals","G","num"],["l10_goals","L10","num"],["l10_shots","L10 SOG","num"],
-  ["opp_goalie","Opp goalie"],["status","Status"]];
+  ["opp_goalie","Opp goalie"],["status","Status"]]);
 let sortKey="prob", sortDir=-1;
 function el(tag,text,cls){const e=document.createElement(tag); if(text!=null) e.textContent=text; if(cls) e.className=cls; return e;}
 function fmtTime(iso){ if(!iso) return ""; return new Date(iso).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}); }
@@ -707,6 +1001,11 @@ fillDays(BOOT.archive);
 fetch(BOOT.rel + "list.json", {cache:"no-store"}).then(r=>r.ok?r.json():null).then(l=>{ if(Array.isArray(l)) fillDays(l); }).catch(()=>{});
 $("day").onchange = e => { location.href = BOOT.rel + e.target.value + ".html"; };
 $("notes").textContent = (DATA.notes||[]).join("  ");
+const SRC = DATA.source_status||[];
+if(SRC.length){
+  $("srcsum").textContent = `Data sources: ${SRC.filter(x=>x.ok).length} of ${SRC.length} loaded on this update`;
+  for(const x of SRC){ const li=el("li"); li.appendChild(el("span",x.ok?"✓ ":"– ",x.ok?"ok":"no")); li.appendChild(el("b",x.name)); li.appendChild(document.createTextNode(" — "+x.detail)); $("srclist").appendChild(li); }
+} else $("srcbox").style.display="none";
 
 const R = DATA.results;
 // game cards
@@ -716,6 +1015,7 @@ for(const gm of DATA.games){
   const ol=el("ol");
   for(const p of R.filter(x=>x.game===gm.key).slice(0,3)){ const li=el("li"); li.appendChild(el("b",p.player)); li.appendChild(document.createTextNode(` ${p.team} · ${(p.prob*100).toFixed(0)}%`)); ol.appendChild(li); }
   card.appendChild(ol);
+  if(gm.b2b&&gm.b2b.length) card.appendChild(el("div",`Back-to-back: ${gm.b2b.join(", ")}`,"b2b"));
   card.onclick=()=>{ $("fGame").value = $("fGame").value===gm.key ? "" : gm.key; table(); };
   $("games").appendChild(card);
   $("fGame").add(new Option(`${gm.away} @ ${gm.home}`, gm.key));
@@ -739,7 +1039,7 @@ function table(){
     th.appendChild(h);
   }
   const tb=$("tbody"); tb.replaceChildren();
-  if(!R.length){ const tr=el("tr"); const td=el("td",(DATA.notes||[])[0]||"No games today.","empty"); td.colSpan=14; tr.appendChild(td); tb.appendChild(tr); $("count").textContent=""; return; }
+  if(!R.length){ const tr=el("tr"); const td=el("td",(DATA.notes||[])[0]||"No games today.","empty"); td.colSpan=COLS.length; tr.appendChild(td); tb.appendChild(tr); $("count").textContent=""; return; }
   const rows=filtered(), maxP=Math.max(...R.map(x=>x.prob), .01);
   $("count").textContent=`${rows.length} of ${R.length} skaters`;
   const frag=document.createDocumentFragment();
@@ -747,9 +1047,17 @@ function table(){
     const tr=el("tr");
     tr.appendChild(el("td",x.rank,"num")); tr.appendChild(el("td",x.player)); tr.appendChild(el("td",x.team));
     tr.appendChild(el("td",(x.home?"vs ":"@ ")+x.opp,"dim")); tr.appendChild(el("td",x.pos,"dim"));
+    tr.appendChild(el("td",x.line||"–","dim")); tr.appendChild(el("td",x.pp_unit||"–",x.pp_unit==="PP1"?"":"dim"));
     const tp=el("td",null,"num"), pb=el("div",null,"pbar"), tk=el("div",null,"track"), bar=el("i");
     bar.style.width=(x.prob/maxP*100).toFixed(0)+"%"; tk.appendChild(bar); pb.appendChild(tk); pb.appendChild(el("span",(x.prob*100).toFixed(1)+"%")); tp.appendChild(pb); tr.appendChild(tp);
-    tr.appendChild(el("td",x.fair_odds,"num")); tr.appendChild(el("td",x.exp_goals.toFixed(2),"num")); tr.appendChild(el("td",x.proj_toi.toFixed(1),"num"));
+    tr.appendChild(el("td",x.fair_odds,"num"));
+    if(DATA.has_odds){
+      const b=el("td",x.book_odds==null?"–":(x.book_odds>0?"+":"")+x.book_odds,"num"); if(x.book) b.title=x.book; tr.appendChild(b);
+      tr.appendChild(el("td",x.mkt_prob==null?"–":(x.mkt_prob*100).toFixed(1)+"%","num"));
+      tr.appendChild(el("td",x.edge==null?"–":(x.edge>0?"+":"")+(x.edge*100).toFixed(1),"num "+(x.edge>0?"pos":"neg")));
+    }
+    tr.appendChild(el("td",x.exp_goals.toFixed(2),"num")); tr.appendChild(el("td",x.proj_toi.toFixed(1),"num"));
+    tr.appendChild(el("td",x.pp_toi==null?"–":x.pp_toi.toFixed(1),"num"));
     tr.appendChild(el("td",x.goals,"num")); tr.appendChild(el("td",x.l10_goals??"–","num")); tr.appendChild(el("td",x.l10_shots??"–","num"));
     const tg=el("td"); tg.appendChild(document.createTextNode(x.opp_goalie+" "));
     const conf=/confirm/i.test(x.goalie_status), proj=/projected/i.test(x.goalie_status);
@@ -760,7 +1068,7 @@ function table(){
   tb.appendChild(frag);
 }
 $("csv").onclick=()=>{
-  const cols=["rank","player","team","opp","home","pos","prob","fair_odds","exp_goals","proj_toi","rate60","xg60","gp","goals","ppg","l10_goals","l10_shots","opp_goalie","goalie_status","goalie_factor","opp_def_factor","status","game"];
+  const cols=["rank","player","team","opp","home","pos","line","pp_unit","prob","fair_odds","book_odds","book","mkt_prob","edge","exp_goals","proj_toi","pp_toi","pp_share","rate60","xg60","gp","goals","ppg","l10_goals","l10_shots","opp_goalie","goalie_status","goalie_factor","opp_def_factor","opp_pk","b2b","opp_b2b","status","game"];
   const esc=v=>{ v=v==null?"":String(v); return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v; };
   const a=document.createElement("a");
   a.href=URL.createObjectURL(new Blob([[cols.join(",")].concat(filtered().map(r=>cols.map(c=>esc(r[c])).join(","))).join("\n")],{type:"text/csv"}));

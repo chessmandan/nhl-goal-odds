@@ -27,6 +27,8 @@ jobs:
           python-version: "3.12"
 
       - name: Build today's page
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}   # optional; see README
         run: python build_page.py
 
       - name: Publish

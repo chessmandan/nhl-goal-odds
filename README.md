@@ -6,13 +6,39 @@ games, ranked by his probability of scoring at least one goal.
 GitHub runs `build_page.py` at about 10 AM and again at about 4:30 PM Eastern,
 after most starting goalies are confirmed. The script pulls data from:
 
-- **NHL API:** schedule, rosters, season stats, last-10-game logs
-- **MoneyPuck.com:** expected goals, team defence and goalie quality. Free for
-  non-commercial use; the page credits MoneyPuck.
-- **Daily Faceoff:** confirmed and likely starting goalies
+| Source | What it adds |
+|---|---|
+| **NHL API** | Schedule, rosters, season stats, last-10-game logs (recent ice time, games missed), back-to-backs |
+| **NHL stats service** | Each player's power-play minutes; each team's power-play and penalty-kill rates |
+| **MoneyPuck.com** | Expected goals overall and on the power play, even-strength and penalty-kill defence, goalie quality. Free for non-commercial use; the page credits MoneyPuck. |
+| **Daily Faceoff** | Starting goalies; projected lines, power-play units and game-time decisions |
+| **ESPN** | Injury report (out, injured reserve, day-to-day) |
+| **The Odds API** *(optional)* | Sportsbook anytime-goal prices, to compare the model with the market |
 
-The finished page is published to GitHub Pages. Each day is also saved under
-`docs/days/`, and a **Day** menu on the page lets you look back.
+Each update lists on the page which sources loaded, so you can see when one is
+missing. Natural Stat Trick blocks automated downloads from GitHub's servers,
+and Evolving-Hockey is subscription-only, so neither is used.
+
+**How the model uses them:** a player's scoring rate (expected goals and goals,
+pulled toward the league average) × projected minutes. His chances are split
+into even strength and power play. The even-strength part is scaled by the
+opponent's 5-on-5 defence. The power-play part is scaled by how leaky the
+opponent's penalty kill is and how often they're shorthanded. Then come the
+opposing starting goalie, home ice, and back-to-back fatigue. Injury,
+game-time-decision and lineup flags lower the chance he plays at all.
+
+## Optional: sportsbook prices
+
+1. Get a free key at https://the-odds-api.com. The free plan has 500 credits a
+   month. Each game costs one credit per update, and prices are fetched only on
+   the afternoon update (and on manual runs), so about 7 games a day uses
+   roughly 220 credits a month.
+2. In the repository: **Settings → Secrets and variables → Actions → New
+   repository secret**. Name it `ODDS_API_KEY`, paste the key, click
+   **Add secret**.
+3. From the next afternoon update, the table gains **Book** (best price),
+   **Mkt** (the market's implied chance) and **Edge** (the model's chance minus
+   the market's) columns.
 
 ## One-time setup (about 10 minutes)
 
