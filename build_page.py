@@ -294,8 +294,18 @@ NHL_STATS = "https://api.nhle.com/stats/rest/en"
 
 def get_pp_toi(season):
     sid = f"{season}{season + 1}"
-    js = get_json(f"{NHL_STATS}/skater/timeonice?limit=-1&cayenneExp=seasonId={sid}%20and%20gameTypeId=2") or {}
-    return {r["playerId"]: num(r.get("ppTimeOnIcePerGame")) / 60.0 for r in js.get("data", []) if r.get("playerId")}
+    out, start = {}, 0
+    while start < 3000:   # the service returns 100 rows per page
+        js = get_json(f"{NHL_STATS}/skater/timeonice?start={start}&limit=100"
+                      f"&sort=playerId&cayenneExp=seasonId={sid}%20and%20gameTypeId=2") or {}
+        rows = js.get("data", [])
+        for r in rows:
+            if r.get("playerId"):
+                out[r["playerId"]] = num(r.get("ppTimeOnIcePerGame")) / 60.0
+        start += 100
+        if len(rows) < 100 or start >= num(js.get("total"), 0):
+            break
+    return out
 
 
 def get_team_special_teams(season):
@@ -313,12 +323,13 @@ def get_espn_injuries():
     js = get_json("https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries", use_cache=False) or {}
     out = {}
     for team in js.get("injuries", []):
-        tname = norm(team.get("displayName"))
+        idx = out.setdefault(norm(team.get("displayName")), NameIndex())
         for inj in team.get("injuries", []):
             a = inj.get("athlete") or {}
             status = inj.get("status") or (inj.get("type") or {}).get("description", "")
             detail = (inj.get("details") or {}).get("type", "") or inj.get("shortComment", "")
-            out[(tname, norm(a.get("displayName")))] = {"status": status, "detail": detail}
+            if a.get("displayName"):
+                idx.add(a["displayName"], {"status": status, "detail": detail})
     return out
 
 
@@ -355,13 +366,15 @@ def get_dfo_lines(slug):
         return None
     pp = (d.get("props") or {}).get("pageProps") or {}
     comb = pp.get("combinations") or {}
-    players = {}
+    players = NameIndex()
     for p in comb.get("players") or []:
-        key = norm(p.get("name"))
-        if not key:
+        if not norm(p.get("name")):
             continue
         g = (p.get("groupIdentifier") or "").lower()
-        e = players.setdefault(key, {"line": None, "pp": None, "injury": None, "gtd": False})
+        e = players.get(norm(p["name"]))
+        if e is None:
+            e = {"line": None, "pp": None, "injury": None, "gtd": False}
+            players.add(p["name"], e)
         if re.fullmatch(r"[fd]\d", g):
             e["line"] = g.upper()
         elif re.fullmatch(r"pp\d", g):
@@ -371,7 +384,7 @@ def get_dfo_lines(slug):
         if p.get("gameTimeDecision"):
             e["gtd"] = True
     return {"players": players, "updated": comb.get("updatedAt"),
-            "lineup_known": sum(1 for e in players.values() if e["line"]) >= 15}
+            "lineup_known": sum(1 for e in players.values() if e and e["line"]) >= 15}
 
 
 # ----------------------------------------------------------------------------
@@ -470,6 +483,27 @@ def get_starting_goalies(date_str):
         if found:
             return found
     return []
+
+
+def alt_key(name):
+    """First initial + last name, e.g. 'Alexander Kerfoot' -> 'akerfoot' (matches 'Alex Kerfoot')."""
+    parts = (name or "").split()
+    return (norm(parts[0])[:1] + norm(" ".join(parts[1:]))) if len(parts) > 1 else norm(name)
+
+
+class NameIndex(dict):
+    """Lookup by full name, falling back to first initial + last name when that is unique."""
+    def __init__(self):
+        super().__init__()
+        self.alt = {}
+
+    def add(self, name, value):
+        self[norm(name)] = value
+        k = alt_key(name)
+        self.alt[k] = None if (k in self.alt and self.alt[k] is not value) else value
+
+    def find(self, name):
+        return self.get(norm(name)) or self.alt.get(alt_key(name))
 
 
 def norm(s):
@@ -594,7 +628,8 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
 
     log("Loading ESPN injury report")
     injuries = get_espn_injuries()
-    status("ESPN injury report", bool(injuries), f"{len(injuries)} players listed" if injuries else "unavailable")
+    n_inj = sum(len(v) for v in injuries.values())
+    status("ESPN injury report", bool(injuries), f"{n_inj} players listed" if injuries else "unavailable")
 
     lines = {}
     if not no_dfo:
@@ -746,7 +781,8 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
                 flags = [] if missed == 0 else [f"missed last {missed}"]
 
                 # ESPN injury report
-                inj = injuries.get((norm(f'{game["places"][team]} {game["names"][team]}'), norm(p["name"])))
+                inj_idx = injuries.get(norm(f'{game["places"][team]} {game["names"][team]}'))
+                inj = inj_idx.find(p["name"]) if inj_idx else None
                 if inj:
                     w = espn_status_weight(inj["status"])
                     if w == 0 and not include_out:
@@ -754,7 +790,7 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
                     avail = min(avail, w if w > 0 else 0.05)
                     flags.append(f'{inj["status"]}' + (f' ({inj["detail"]})' if inj["detail"] else ""))
                 # Daily Faceoff lineup
-                dl = (tl or {}).get("players", {}).get(norm(p["name"])) if tl else None
+                dl = tl["players"].find(p["name"]) if tl else None
                 line = dl["line"] if dl else None
                 pp_unit = dl["pp"] if dl else None
                 if dl and dl["injury"]:
@@ -788,7 +824,9 @@ def compute(date_str, fast=False, no_dfo=False, include_out=False):
 
                 lam = rate60 * toi / 60.0 * tf * gf * sched_f * (HOME_FACTOR if home else AWAY_FACTOR)
                 prob = avail * poisson_p(lam)
-                mk = odds.get(norm(p["name"]))
+                mk = odds.get(norm(p["name"])) or next((v for k2, v in odds.items()
+                                                        if k2.endswith(norm(p["name"].split()[-1]))
+                                                        and k2[:1] == norm(p["name"])[:1]), None)
                 results.append({
                     "id": p["id"], "player": p["name"], "team": team, "opp": opp, "home": home,
                     "pos": p.get("pos_code", pos), "group": pos, "prob": round(prob, 4),
